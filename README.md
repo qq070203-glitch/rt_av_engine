@@ -9,38 +9,62 @@
 
 ## 一、系统架构
 
-```text
-【服务端 server】                                      【客户端 client】
-  WAV 音频文件                                            ┌─ 线程 1：UDP 收包（生产者）
-       │  (wav_reader 每 20ms 切一帧 1920B PCM)            │        │
-       ▼                                                  │        ▼
-  UDP 发包 ══════ 媒体流 (UDP + 12B 自定义包头) ══════════▶│  Jitter Buffer（锁 + 条件变量 + 重排 + PLC）
-       ▲                                                  │        │
-       │  (epoll 收到 START 后开始推流)                    │        ▼
-  TCP epoll ◄════ 控制信令 (TCP + 4B 大端长度头) ═════════▶│  线程 2：ALSA 实时放音 / WAV 导出（消费者）
+```mermaid
+flowchart LR
+    subgraph SRV["服务端 (server)"]
+        WAV["WAV 音频文件 (48kHz / 16bit)"] --> READER["wav_reader (每 20ms 切一帧 1920B)"]
+        READER --> UDP_TX["UDP 发包器 (sendto + 12B 包头)"]
+        EPOLL["TCP epoll 控制服务 (8888 端口)"] -.->|"收到 START 后触发推流"| READER
+    end
+
+    subgraph NET["网络传输层"]
+        TCP_CH["TCP 控制信令 (4B 大端长度头防粘包)"]
+        UDP_CH["UDP 媒体流 (12B packed 包头: seq + ts)"]
+    end
+
+    subgraph CLI["客户端 (client · 生产者-消费者双线程)"]
+        CTRL["TCP 握手 (START / OK / STOP)"]
+        RX["线程 1: UDP 收包 (生产者)"] --> JB["Jitter Buffer (64 格环形重排 + 锁/条件变量 + PLC 补静音)"]
+        JB --> PLAY["线程 2: ALSA 实时放音 / WAV 导出 (消费者)"]
+    end
+
+    EPOLL <--> TCP_CH <--> CTRL
+    UDP_TX --> UDP_CH --> RX
+
+    classDef srv fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a;
+    classDef net fill:#fef3c7,stroke:#f59e0b,color:#78350f;
+    classDef cli fill:#ecfdf5,stroke:#10b981,color:#065f46;
+    class WAV,READER,UDP_TX,EPOLL srv;
+    class TCP_CH,UDP_CH net;
+    class CTRL,RX,JB,PLAY cli;
 ```
 
 ---
 
 ## 二、模块划分（4 层解耦）
 
-```text
-rt_av_engine/
-├── protocol/                  # 协议层：媒体包头与控制信令定义
-│   ├── av_packet.h            #   12 字节 packed UDP 媒体包头（media_type/codec/len/seq/ts）
-│   └── ctrl_proto.h           #   TCP 控制信令端口与缓冲区常量
-├── transport/                 # 传输层：纯网络收发，与音频业务解耦
-│   ├── tcp_ctrl.c / .h        #   TCP epoll 服务 + 4 字节大端长度头 + readn/writen 防粘包
-│   └── udp_media.c / .h       #   UDP sendto/recvfrom 封装 + 网络字节序转换
-├── buffer/                    # 缓冲层：核心抗弱网模块
-│   └── jitter_buffer.c / .h   #   64 格环形槽位 (seq % 64) O(1) 重排 + 互斥锁/条件变量 + PLC 补静音
-├── io/                        # 输入输出层：文件与声卡操作
-│   ├── wav_reader.c / .h      #   解析 44 字节 WAV 头、生成测试音频、按 20ms 切帧读取 PCM
-│   └── alsa_player.c / .h     #   ALSA 声卡播放封装 + -EPIPE (Underrun) 自动恢复
-├── app/                       # 主程序入口
-│   ├── server_main.c          #   支持正常模式与 --chaos（5% 丢包 + 60/100ms 抖动）
-│   └── client_main.c          #   双线程收包播放，支持 --delay / --out / --no-audio
-└── Makefile
+```mermaid
+flowchart TB
+    APP["app/ 主程序入口 (server_main.c / client_main.c)"]
+
+    TRANS["transport/ 传输层 (tcp_ctrl.c + udp_media.c)"]
+    BUF["buffer/ 缓冲层 (jitter_buffer.c: O(1) 环形重排 + PLC)"]
+    IO["io/ 输入输出层 (wav_reader.c + alsa_player.c)"]
+
+    PROTO["protocol/ 协议层 (av_packet.h 12B媒体头 + ctrl_proto.h 信令常量)"]
+
+    APP --> TRANS
+    APP --> BUF
+    APP --> IO
+    TRANS --> PROTO
+    BUF --> PROTO
+
+    classDef top fill:#f3e8ff,stroke:#8b5cf6,color:#4c1d95;
+    classDef mid fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a;
+    classDef base fill:#fef2f2,stroke:#ef4444,color:#7f1d1d;
+    class APP top;
+    class TRANS,BUF,IO mid;
+    class PROTO base;
 ```
 
 ---
