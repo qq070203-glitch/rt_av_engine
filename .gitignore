@@ -1,0 +1,7 @@
+server
+client
+*.o
+*.wav
+*.pcm
+*.log
+.vscode/
