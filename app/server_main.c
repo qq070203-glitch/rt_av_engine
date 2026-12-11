@@ -6,6 +6,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,9 +15,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#define MAX_EVENTS  16
-#define DELAY_SLOTS 8
-#define WAV_PATH    "test_audio.wav"
+#define MAX_EVENTS   16
+#define DELAY_SLOTS  8
+#define HIST_SLOTS   64
+#define WAV_PATH     "test_audio.wav"
 
 typedef struct {
     int            active;
@@ -25,7 +27,41 @@ typedef struct {
     uint8_t        data[AV_MAX_PAYLOAD];
 } DelayedPkt;
 
-static void stream_wav_over_udp(const char *client_ip, uint16_t udp_port,
+typedef struct {
+    int            valid;
+    uint32_t       seq;
+    AvPacketHeader hdr;
+    uint8_t        data[AV_MAX_PAYLOAD];
+} HistorySlot;
+
+static void handle_pending_nacks(int tcp_fd, int udp_sock,
+                                 const struct sockaddr_in *dst,
+                                 const HistorySlot *history,
+                                 uint32_t *nack_resent) {
+    struct pollfd pfd;
+    pfd.fd = tcp_fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+
+    while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        char msg[CTRL_MAX_MSG];
+        int len = tcp_recv_msg(tcp_fd, msg, sizeof(msg));
+        if (len <= 0) break;
+
+        uint32_t nseq = 0;
+        if (sscanf(msg, "NACK %u", &nseq) == 1 && nseq > 0) {
+            const HistorySlot *slot = &history[nseq % HIST_SLOTS];
+            if (slot->valid && slot->seq == nseq) {
+                if (udp_send_av_packet(udp_sock, dst, &slot->hdr, slot->data) == 0) {
+                    (*nack_resent)++;
+                }
+            }
+        }
+        pfd.revents = 0;
+    }
+}
+
+static void stream_wav_over_udp(int tcp_fd, const char *client_ip, uint16_t udp_port,
                                 const WavInfo *info, int chaos) {
     WavReader reader;
     if (wav_reader_open(&reader, WAV_PATH) != 0) return;
@@ -50,10 +86,14 @@ static void stream_wav_over_udp(const char *client_ip, uint16_t udp_port,
     DelayedPkt dqueue[DELAY_SLOTS];
     memset(dqueue, 0, sizeof(dqueue));
 
+    HistorySlot history[HIST_SLOTS];
+    memset(history, 0, sizeof(history));
+
     uint8_t frame_buf[AV_MAX_PAYLOAD];
     uint32_t seq = 1;
     uint32_t step = 1;
     uint32_t sent_cnt = 0;
+    uint32_t nack_resent = 0;
     int flen = 0;
 
     while ((flen = wav_reader_read_frame(&reader, frame_buf, sizeof(frame_buf))) > 0) {
@@ -64,7 +104,15 @@ static void stream_wav_over_udp(const char *client_ip, uint16_t udp_port,
         hdr.seq          = seq;
         hdr.timestamp_ms = seq * 20;
 
-        /* Release any delayed packets whose jitter window has elapsed */
+        /* Always cache original frame in 64-slot ring history before network loss */
+        HistorySlot *hslot = &history[seq % HIST_SLOTS];
+        hslot->valid = 1;
+        hslot->seq   = seq;
+        hslot->hdr   = hdr;
+        memcpy(hslot->data, frame_buf, (size_t)flen);
+
+        handle_pending_nacks(tcp_fd, udp_sock, &dst, history, &nack_resent);
+
         for (int i = 0; i < DELAY_SLOTS; i++) {
             if (dqueue[i].active && step >= dqueue[i].release_step) {
                 if (udp_send_av_packet(udp_sock, &dst, &dqueue[i].hdr, dqueue[i].data) == 0) {
@@ -75,7 +123,6 @@ static void stream_wav_over_udp(const char *client_ip, uint16_t udp_port,
         }
 
         if (chaos && (seq % 20 == 0)) {
-            /* 5% packet loss */
             seq++;
             step++;
             usleep(20000);
@@ -115,27 +162,22 @@ static void stream_wav_over_udp(const char *client_ip, uint16_t udp_port,
         usleep(20000);
     }
 
-    /* Flush remaining delayed packets at stream end */
-    for (int extra = 0; extra < 6; extra++) {
-        int any_left = 0;
+    /* Post-stream flush window for delayed packets and late NACK requests */
+    for (int extra = 0; extra < 10; extra++) {
+        handle_pending_nacks(tcp_fd, udp_sock, &dst, history, &nack_resent);
         for (int i = 0; i < DELAY_SLOTS; i++) {
-            if (dqueue[i].active) {
-                if (step >= dqueue[i].release_step) {
-                    if (udp_send_av_packet(udp_sock, &dst, &dqueue[i].hdr, dqueue[i].data) == 0) {
-                        sent_cnt++;
-                    }
-                    dqueue[i].active = 0;
-                } else {
-                    any_left = 1;
+            if (dqueue[i].active && step >= dqueue[i].release_step) {
+                if (udp_send_av_packet(udp_sock, &dst, &dqueue[i].hdr, dqueue[i].data) == 0) {
+                    sent_cnt++;
                 }
+                dqueue[i].active = 0;
             }
         }
-        if (!any_left) break;
         step++;
         usleep(20000);
     }
 
-    printf("[Server] stream finished (sent %u packets).\n", sent_cnt);
+    printf("[Server] stream finished (sent=%u, nack_resent=%u).\n", sent_cnt, nack_resent);
     fflush(stdout);
     close(udp_sock);
     wav_reader_close(&reader);
@@ -220,7 +262,7 @@ int main(int argc, char *argv[]) {
                              info.channels, info.total_frames_20ms);
                     tcp_send_msg(fd, reply);
 
-                    stream_wav_over_udp(ip, udp_port, &info, chaos);
+                    stream_wav_over_udp(fd, ip, udp_port, &info, chaos);
                 } else if (strcmp(msg, "STOP") == 0) {
                     tcp_send_msg(fd, "BYE");
                 }
