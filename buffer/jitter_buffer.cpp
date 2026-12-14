@@ -46,12 +46,9 @@ bool JitterBuffer::pop(std::vector<uint8_t>& out_buf, uint16_t frame_bytes, bool
     });
     started_ = true;
 
-    out_buf.assign(frame_bytes, 0);
-
     Slot& slot = slots_[next_play_seq_ % kCapacity];
     if (slot.valid && slot.seq == next_play_seq_) {
-        size_t copy_len = std::min<size_t>(slot.data.size(), frame_bytes);
-        std::copy_n(slot.data.begin(), copy_len, out_buf.begin());
+        out_buf = std::move(slot.data);
         slot.valid = false;
         slot.data.clear();
         buffered_count_--;
@@ -65,6 +62,7 @@ bool JitterBuffer::pop(std::vector<uint8_t>& out_buf, uint16_t frame_bytes, bool
         return false;
     }
 
+    out_buf.assign(frame_bytes, 0);
     next_play_seq_++;
     stats_.plc_silence++;
     is_silence = true;
